@@ -1,0 +1,12 @@
+node_modules/
+.expo/
+dist/
+build/
+*.log
+*.local
+.DS_Store
+android/local.properties
+ios/Pods/
+ios/build/
+*.xcuserstate
+xcuserdata/

@@ -1,0 +1,5 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {"modules": ["LumiCastModule", "LumiMediaModule", "LumiPlayerModule"]},
+  "android": {"modules": ["app.lumi.video.LumiCastModule", "app.lumi.video.LumiMediaModule", "app.lumi.video.LumiPlayerModule"]}
+}

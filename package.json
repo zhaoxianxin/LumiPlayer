@@ -1,0 +1,32 @@
+{
+  "name": "lumi-player",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start",
+    "prebuild": "expo prebuild --no-install",
+    "ios": "expo run:ios",
+    "android": "expo run:android",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "expo": "58.1.1",
+    "expo-clipboard": "~58.0.4",
+    "expo-keep-awake": "58.0.4",
+    "expo-screen-orientation": "~58.0.4",
+    "expo-splash-screen": "~58.0.15",
+    "lucide-react-native": "1.96.0",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-safe-area-context": "5.11.1",
+    "react-native-svg": "15.16.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0",
+    "prettier": "^3.6.0",
+    "typescript": "~5.9.3"
+  }
+}

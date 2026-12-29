@@ -1,0 +1,13 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+group = 'app.lumi.media'
+version = '1.0.0'
+android {
+  namespace 'app.lumi.media'
+  defaultConfig { consumerProguardFiles 'consumer-rules.pro' }
+}
+dependencies {
+  implementation 'org.videolan.android:libvlc-all:3.7.8'
+}
