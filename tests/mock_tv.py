@@ -21,11 +21,19 @@ class Renderer(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_GET(self):
-        self.xml(f'<root><device><friendlyName>模拟电视</friendlyName><UDN>uuid:lumi-test</UDN><serviceList><service><serviceType>{service}</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>')
+        key = self.path.split(".")[0][1:]
+        model = "Fun TV MediaRenderer" if key == "fun" else "Windows Media Player"
+        self.xml(f'<root><device><friendlyName>模拟电视</friendlyName><UDN>uuid:{key}</UDN><modelName>{model}</modelName><serviceList><service><serviceType>{service}</serviceType><controlURL>/{key}/control</controlURL></service></serviceList></device></root>')
     def do_POST(self):
         global state,uri,position
         tree=ET.fromstring(self.rfile.read(int(self.headers['content-length'])))
         op=self.headers['SOAPAction'].strip('"').split('#')[-1]
+        if self.path == "/fun/control" and op == "GetTransportInfo":
+            self.xml("<result><CurrentTransportState>STOPPED</CurrentTransportState><CurrentTransportStatus>ERROR_OCCURRED</CurrentTransportStatus></result>")
+            return
+        if self.path == "/fun/control" and op == "GetPositionInfo":
+            self.send_error(500)
+            return
         if op=='SetAVTransportURI':
             uri=tree.findtext('.//CurrentURI')
             assert uri.startswith('http://127.0.0.1:')
@@ -41,7 +49,8 @@ with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_INET,socket.
         for _ in range(3):
             packet,peer=udp.recvfrom(8192)
             if packet.startswith(b'M-SEARCH'):
-                udp.sendto(f'HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{http.server_port}/desc.xml\r\n\r\n'.encode(),peer)
+                for key in ("fun", "windows"):
+                    udp.sendto(f'HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{http.server_port}/{key}.xml\r\n\r\n'.encode(),peer)
     threading.Thread(target=respond,daemon=True).start()
     threading.Thread(target=http.serve_forever,daemon=True).start()
     # Change only the test copy. Production keeps private-address and multicast checks.

@@ -7,6 +7,7 @@ import java.io.*
 import java.net.*
 import java.util.UUID
 import java.util.concurrent.*
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /** Separate capability URLs for playback and write-only transfer. No arbitrary file paths on GET. */
@@ -21,6 +22,8 @@ internal class LocalHttp(
   private val prefix="/"+UUID.randomUUID().toString().replace("-","").take(if(folder==null)32 else 16)+"/"
   private val authority="$host:${listener.localPort}"
   val url="http://$authority$prefix"
+  private val sent = AtomicLong()
+  val streamedBytes: Double get() = sent.get().toDouble()
   private val workers=Executors.newFixedThreadPool(5)
   private val active=ConcurrentHashMap.newKeySet<Socket>()
   init {
@@ -38,12 +41,13 @@ internal class LocalHttp(
   override fun close(){
     listener.close();active.forEach{runCatching{it.close()}};workers.shutdownNow()
   }
-  private fun copy(input:InputStream,out:OutputStream,length:Long) {
+  private fun copy(input:InputStream,out:OutputStream,length:Long,media:Boolean=false) {
     val buffer=ByteArray(128*1024);var remain=length
     while(remain>0){
       val n=input.read(buffer,0,minOf(buffer.size.toLong(),remain).toInt())
       if(n<=0)throw EOFException()
       out.write(buffer,0,n);remain-=n
+      if(media) sent.addAndGet(n.toLong())
     }
   }
   private fun serve(s:Socket){
@@ -124,7 +128,7 @@ internal class LocalHttp(
       stream.use {
         var skip=start
         while(skip>0){val n=it.skip(skip);if(n>0)skip-=n else if(it.read()<0)return else skip--}
-        copy(it,output,length)
+        copy(it,output,length,media=bytes==null && !key.endsWith(".key"))
       }
       output.flush()
     }

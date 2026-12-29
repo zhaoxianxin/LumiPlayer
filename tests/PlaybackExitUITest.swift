@@ -16,6 +16,18 @@ final class PlaybackExitUITest: XCTestCase {
   func tab(_ index: Int) {
     app.coordinate(withNormalizedOffset: CGVector(dx: (CGFloat(index) + 0.5) / 4, dy: 0.927)).tap()
   }
+  func unlockTestDevice() {
+    let grid = app.descendants(matching: .any).matching(identifier: "gesture-grid").firstMatch
+    XCTAssertTrue(grid.waitForExistence(timeout: 12))
+    let enroll = item("设置手势锁").exists
+    if enroll {
+      drawTestPattern(in: app)
+      _ = need("再次绘制手势")
+    } else {
+      _ = need("绘制手势解锁")
+    }
+    drawTestPattern(in: app)
+  }
   func upload(_ name: String) throws {
     tab(2)
     app.buttons["开启接收"].tap()
@@ -42,11 +54,47 @@ final class PlaybackExitUITest: XCTestCase {
     tab(0)
     _ = need(name)
   }
+  func testBackgroundResume() throws {
+    continueAfterFailure = false
+    let name = "Resume" + String(UUID().uuidString.prefix(5))
+    app.launchEnvironment = ["LUMI_USE_METRO": "0", "LUMI_TRACE_VLC": "1"]
+    app.launch()
+    unlockTestDevice()
+    _ = need("无线传输", timeout: 12)
+    try upload(name)
+    need(name).tap()
+    _ = need("暂停")
+    sleep(2)
+    let elapsed = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "00:[0-9][0-9]")).firstMatch
+    for round in 1...2 {
+      XCUIDevice.shared.press(.home)
+      sleep(3)
+      app.activate()
+      unlockTestDevice()
+      let play = app.descendants(matching: .any).matching(NSPredicate(format: "label == '播放'")).firstMatch
+      XCTAssertTrue(play.waitForExistence(timeout: 6))
+      let frozen = elapsed.label
+      sleep(2)
+      XCTAssertEqual(elapsed.label, frozen)
+      play.tap()
+      _ = need("暂停")
+      sleep(2)
+      XCTAssertGreaterThan(elapsed.label, frozen)
+      let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+      image.name = "Resumed-\(round)"
+      image.lifetime = .keepAlways
+      add(image)
+    }
+    if !item("返回").exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.18)).tap() }
+    need("返回").tap()
+    _ = need("无线传输")
+  }
   func testBackWhilePlaying() throws {
     continueAfterFailure = false
     let name = "Mid" + String(UUID().uuidString.prefix(5))
     app.launchEnvironment = ["LUMI_USE_METRO": "0", "LUMI_TRACE_VLC": "1"]
     app.launch()
+    unlockTestDevice()
     _ = need("无线传输", timeout: 12)
     try upload(name)
     for i in 1...16 {

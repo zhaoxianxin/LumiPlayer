@@ -15,6 +15,7 @@ class MainActivity : ReactActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     SplashScreenManager.registerOnActivity(this)
     super.onCreate(null)
+    if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
   }
 
   /**

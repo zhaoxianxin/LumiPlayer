@@ -46,12 +46,14 @@ import Foundation
   print("PASS • offline playlist, local links, cleanup preserves originals")
   let media=try LocalHTTP(host:"127.0.0.1",json:String(decoding:json,as:UTF8.self))
   let url=media.url+"0.ts"
-  try await check(url,200,"GET",[:],nil,data)
   try await check(url,200,"HEAD",[:],nil,Data())
+  precondition(media.streamedBytes == 0)
+  try await check(url,200,"GET",[:],nil,data)
   try await check(url,206,"GET",["Range":"bytes=0-9"],nil,data.prefix(10))
   try await check(url,206,"GET",["Range":"bytes=-3"],nil,Data("END".utf8))
   try await check(url,416,"GET",["Range":"bytes=9999999-"])
   try await check(media.url+"not-shared.ts",404)
+  precondition(media.streamedBytes == data.count + 13)
   media.close();upload.close()
   do { _ = try await URLSession.shared.data(from:URL(string:url)!); fatalError("revoked URL still usable") } catch {}
   print("PASS • local upload, duplicate, traversal, origin, private paths, full stream, HEAD, ranges, revocation")

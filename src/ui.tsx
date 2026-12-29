@@ -29,6 +29,7 @@ import {
   type LucideIcon,
 } from "./icons";
 import { Media } from "./native";
+import { AppLocked } from "./LockContext";
 import { clock, playlists, type Movie } from "./media";
 export const C = {
   bg: "#0B1019",
@@ -212,6 +213,7 @@ export function Sheet({
   children: React.ReactNode;
   orientation?: "auto" | "landscape" | "portrait";
 }) {
+  if (React.useContext(AppLocked)) return null;
   return (
     <Modal
       transparent

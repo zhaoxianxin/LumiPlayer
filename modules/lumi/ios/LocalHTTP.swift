@@ -12,6 +12,11 @@ final class LocalHTTP: @unchecked Sendable {
   private let authority: String
   var url: String { "http://" + authority + prefix }
   private let lock = NSLock()
+  private var sent = 0
+  var streamedBytes: Int {
+    lock.lock(); defer { lock.unlock() }
+    return sent
+  }
   private var clients = Set<Int32>()
   private var stopped = false
   private let assets: [String:Asset]
@@ -182,6 +187,9 @@ final class LocalHTTP: @unchecked Sendable {
     while remaining>0 {
       guard let chunk=try file.read(upToCount:min(remaining,131072)),!chunk.isEmpty else {break}
       try sendData(chunk);remaining-=chunk.count
+      if !key.hasSuffix(".key") {
+        lock.lock(); sent += chunk.count; lock.unlock()
+      }
     }
   }
 }

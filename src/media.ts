@@ -4,6 +4,7 @@ export type Entry = {
   path: string;
   size: number;
   modified: number;
+  directory?: string;
 };
 export type Movie = Entry & { root: Root; title: string; format: string };
 export type Asset = {
@@ -56,7 +57,12 @@ export const sizeLabel = (n: number) =>
       : n > 0
         ? Math.ceil(n / 1024) + " KB"
         : "未知大小";
-export function indexMovies(root: Root, files: Entry[]): Movie[] {
+export function indexMovies(
+  root: Root,
+  files: Entry[],
+  numbered = false,
+  parentHls = false,
+): Movie[] {
   const ucDirs = new Set(
     files
       .filter((f) => segmentNumber.test(basename(f.path)))
@@ -82,13 +88,13 @@ export function indexMovies(root: Root, files: Entry[]): Movie[] {
       // the local one. Only collapse this pair in a numbered cache directory.
       if (
         /^index\.m3u8$/i.test(basename(f.path)) &&
-        ucDirs.has(base(f.path)) &&
+        (numbered || ucDirs.has(base(f.path))) &&
         localIndexes.has(base(f.path))
       )
         return false;
       if (
         format === "ts" &&
-        hlsDirs.some((d) => base(f.path).startsWith(d)) &&
+        (parentHls || hlsDirs.some((d) => base(f.path).startsWith(d))) &&
         ((segments.get(base(f.path)) || 0) > 1 || /\d+\.ts$/i.test(f.path))
       )
         return false;
@@ -127,13 +133,22 @@ const mimes: Record<string, string> = {
   aac: "audio/aac",
   "3gp": "video/3gpp",
 };
-function normalize(path: string) {
+export function normalize(path: string) {
   const parts: string[] = [];
   for (const part of path.split("/")) {
     if (part === "..") parts.pop();
     else if (part && part !== ".") parts.push(part);
   }
   return parts.join("/").normalize("NFC");
+}
+export class MissingResource extends Error {
+  readonly owner: Entry;
+  readonly path: string;
+  constructor(message: string, owner: Entry, path: string) {
+    super(message);
+    this.owner = owner;
+    this.path = path;
+  }
 }
 /** Resolve only items that appeared in the selected folder's native scan. Never fetch a playlist URL. */
 function resolver(files: Entry[]) {
@@ -233,12 +248,14 @@ function resolver(files: Entry[]) {
         if (matches.length > 1) throw ambiguous();
         if (matches.length === 1) return matches[0];
       }
-      throw Error(
+      throw new MissingResource(
         "缺少本地" +
           (use === "key" ? "密钥" : "分片") +
           "「" +
           name +
           "」。请确认该影片已下载完整，并选择包含清单和分片的文件夹。",
+        owner,
+        suffix,
       );
     }
     for (const path of [
@@ -258,12 +275,13 @@ function resolver(files: Entry[]) {
       normalize(suffix).endsWith("/" + normalize(f.path)),
     );
     if (matching.length === 1) return matching[0];
-    throw Error(
+    const message =
       (candidates.length ? "找到多个同名文件，无法定位" : "缺少本地文件") +
-        "「" +
-        name +
-        "」。请添加包含清单、分片和密钥的完整目录。",
-    );
+      "「" +
+      name +
+      "」。请添加包含清单、分片和密钥的完整目录。";
+    if (candidates.length) throw Error(message);
+    throw new MissingResource(message, owner, suffix);
   };
 }
 function resourceFormat(path: string, use: ResourceUse) {

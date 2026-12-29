@@ -1,12 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AppState, Pressable, ScrollView, Text, View } from "react-native";
-import {
-  CheckCircle2,
-  Copy,
-  MonitorUp,
-  Wifi,
-  WifiOff,
-} from "./icons";
+import { CheckCircle2, Copy, MonitorUp, Wifi, WifiOff } from "./icons";
 import { useKeepAwake } from "expo-keep-awake";
 import { setStringAsync } from "expo-clipboard";
 import { Media, allowLan, errorText, type Receipt } from "./native";
@@ -22,6 +16,12 @@ export default function Transfer({ refresh }: { refresh: () => void }) {
     [copied, setCopied] = useState(false);
   const [received, setReceived] = useState<Receipt[]>([]),
     [count, setCount] = useState(0);
+  const dirty = useRef(false);
+  function flush() {
+    if (!dirty.current) return;
+    dirty.current = false;
+    refresh();
+  }
   const generation = useRef(0),
     accepting = useRef(false);
   function stop() {
@@ -31,7 +31,7 @@ export default function Transfer({ refresh }: { refresh: () => void }) {
     setBusy(false);
     setCopied(false);
     void Media.stopUpload();
-    refresh();
+    flush();
   }
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
@@ -39,7 +39,8 @@ export default function Transfer({ refresh }: { refresh: () => void }) {
       setReceived((list) => [item, ...list].slice(0, 24));
       setCount((n) => n + 1);
       clearTimeout(timer);
-      timer = setTimeout(refresh, 900);
+      dirty.current = true;
+      timer = setTimeout(flush, 1500);
     });
     const state = AppState.addEventListener("change", (value) => {
       if (value === "background" && accepting.current) stop();
@@ -50,7 +51,7 @@ export default function Transfer({ refresh }: { refresh: () => void }) {
       state.remove();
       generation.current++;
       void Media.stopUpload();
-      refresh();
+      flush();
     };
   }, []);
   async function start() {

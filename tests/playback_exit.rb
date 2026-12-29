@@ -12,18 +12,21 @@ run!('xcrun', 'simctl', 'get_app_container', device, 'app.lumi.video', 'app')
 
 Dir.mktmpdir('lumi-playback') do |dir|
   Dir.chdir(dir) do
-    FileUtils.cp(File.join(__dir__, 'PlaybackExitUITest.swift'), '.')
+    %w[PlaybackExitUITest.swift PatternInput.h PatternInput.m].each do |name|
+      FileUtils.cp(File.join(__dir__, name), '.')
+    end
     run!(ENV.fetch('FFMPEG', 'ffmpeg'), '-loglevel', 'error', '-f', 'lavfi', '-i',
          'testsrc2=s=1280x720:r=30', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
          '-t', '20', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
          '-c:a', 'aac', '-movflags', 'faststart', 'mid.mp4')
     project = Xcodeproj::Project.new('PlaybackExit.xcodeproj')
     target = project.new_target(:ui_test_bundle, 'PlaybackExit', :ios, '16.4')
-    target.add_file_references([project.main_group.new_file('PlaybackExitUITest.swift')])
+    target.add_file_references(%w[PlaybackExitUITest.swift PatternInput.m].map { |name| project.main_group.new_file(name) })
     target.resources_build_phase.add_file_reference(project.main_group.new_file('mid.mp4'))
     target.build_configurations.each do |config|
       config.build_settings.merge!('PRODUCT_BUNDLE_IDENTIFIER' => 'app.lumi.video.exit-test',
                                    'GENERATE_INFOPLIST_FILE' => 'YES', 'SWIFT_VERSION' => '5.0',
+                                   'SWIFT_OBJC_BRIDGING_HEADER' => 'PatternInput.h',
                                    'TARGETED_DEVICE_FAMILY' => '1')
     end
     project.save

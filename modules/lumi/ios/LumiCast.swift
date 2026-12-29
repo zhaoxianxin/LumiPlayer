@@ -204,8 +204,17 @@ final class LumiCast {
   }
   func status(_ id: String) throws -> [String: Any] {
     let transport = try soap(id, "GetTransportInfo")
-    let position = try soap(id, "GetPositionInfo")
-    return ["state": transport["CurrentTransportState"] ?? "UNKNOWN", "positionMs": Self.seconds(position["RelTime"]), "durationMs": Self.seconds(position["TrackDuration"]), "mediaUrl": (position["TrackURI"]?.hasPrefix("http") == true ? position["TrackURI"]! : "")]
+    // A renderer may reject GetPositionInfo after STOPPED or NO_MEDIA_PRESENT.
+    let position = (try? soap(id, "GetPositionInfo")) ?? [:]
+    let time = [position["RelTime"], position["AbsTime"]].compactMap { $0 }.first { $0.contains(":") }
+    let uri = position["TrackURI"] ?? ""
+    return [
+      "state": transport["CurrentTransportState"] ?? "UNKNOWN",
+      "transportStatus": transport["CurrentTransportStatus"] ?? "",
+      "positionMs": time == nil ? -1 : Self.seconds(time),
+      "durationMs": Self.seconds(position["TrackDuration"]),
+      "mediaUrl": uri.hasPrefix("http") ? uri : ""
+    ]
   }
   func connect(_ id: String, _ uri: String, _ title: String, _ positionMs: Int) throws {
     guard let url = URL(string: uri), ["http", "https"].contains(url.scheme ?? ""), url.user == nil, url.password == nil else { throw LanCastFailure.message("视频地址无效") }

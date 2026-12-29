@@ -6,6 +6,7 @@ import {
   BackHandler,
   FlatList,
   PanResponder,
+  Platform,
   Pressable,
   StatusBar,
   StyleSheet as S,
@@ -22,6 +23,7 @@ import {
   Cast as CastIcon,
   Ellipsis,
   Expand,
+  FolderOpen,
   FastForward,
   Heart,
   Lock,
@@ -48,22 +50,27 @@ import {
   Video,
   allowLan,
   errorText,
+  showLocation,
   type Progress,
   type TV,
 } from "./native";
-import {
-  buildAssets,
-  clock,
-  sizeLabel,
-  type Entry,
-  type Mark,
-  type Movie,
-} from "./media";
+import { playlists, clock, sizeLabel, type Mark, type Movie } from "./media";
 import { Button, C, Cover, IconButton, Row, Sheet, st } from "./ui";
 
+import type { PlaybackIndex } from "./catalog";
+import { AppLocked } from "./LockContext";
+import { frameTimeout, playbackOrder } from "./playbackPolicy";
+import {
+  CastMonitor,
+  groupReceivers,
+  nextReceiver,
+  rememberReceiver,
+  startupLimit,
+  type Receiver,
+} from "./cast";
 type Props = {
   movie: Movie;
-  files: Entry[];
+  playback: PlaybackIndex;
   queue: Movie[];
   start: number;
   autoNext: boolean;
@@ -162,7 +169,7 @@ function SeekBar({
 }
 export default function Player({
   movie,
-  files,
+  playback,
   queue,
   start,
   autoNext,
@@ -179,6 +186,7 @@ export default function Player({
   close,
 }: Props) {
   useKeepAwake();
+  const appLocked = React.useContext(AppLocked);
   const DirectionIcon = directionIcons[direction];
   const frame = useWindowDimensions();
   const edges = useSafeAreaInsets();
@@ -188,6 +196,7 @@ export default function Player({
     immersive,
   );
   const [paused, pause] = useState(false),
+    [suspended, setSuspended] = useState(false),
     [ready, setReady] = useState(false),
     [ended, setEnded] = useState(false),
     [error, setError] = useState("");
@@ -199,17 +208,28 @@ export default function Player({
     [shade, setShade] = useState(0),
     [rate, setRate] = useState(1),
     [fit, setFit] = useState<keyof typeof fits>("fit");
+  const androidHls =
+    Platform.OS === "android" && playlists.includes(movie.format);
+  const [engines, setEngines] = useState(() =>
+    playbackOrder(androidHls, hardware, playback.lastEngine(movie)),
+  );
+  const engine = engines[0],
+    soft = engine === "software";
+  const prepared = useRef<
+    | { assets: string; first: string; duration: number; total: number }
+    | undefined
+  >(undefined);
   const [panel, setPanel] = useState<Panel>(),
     [timer, setTimer] = useState(0),
-    [repeat, loop] = useState(false),
-    [soft, setSoft] = useState(!hardware);
+    [repeat, loop] = useState(false);
   const [tracks, setTracks] = useState<Progress>(),
     [audio, setAudio] = useState<number>();
   const [seek, setSeek] = useState({ target: start, seekId: 0 }),
-    [source, setSource] = useState<{ url: string }>(),
+    [source, setSource] = useState<{ url: string; session: number }>(),
     [retry, setRetry] = useState(0);
-  const [tv, setTV] = useState<TV | undefined>(initialTV),
-    [devices, setDevices] = useState<TV[]>([]),
+  const [tv, setTV] = useState<Receiver | undefined>(initialTV),
+    [devices, setDevices] = useState<Receiver[]>([]),
+    [castNote, setCastNote] = useState(""),
     [looking, searching] = useState(false),
     [castError, setCastError] = useState("");
   const [hint, setHint] = useState(""),
@@ -221,9 +241,12 @@ export default function Player({
     saved = useRef(0),
     live = useRef(true),
     session = useRef(0);
+
   const advanced = useRef(false);
+  const firstFrame = useRef(false);
+  const failed = useRef(false);
   const remote = useRef<TV | undefined>(undefined),
-    remoteBusy = useRef(false),
+    discovery = useRef(0),
     remoteRevision = useRef(0);
   const idx = queue.findIndex((item) => item.uri === movie.uri);
   function persist(force = false) {
@@ -254,6 +277,35 @@ export default function Player({
     remoteRevision.current++;
     if (target && stop) void Cast.command(target.id, "STOP", 0).catch(() => {});
   }
+  // A suspended local video has a position and controls, but no decoder or
+  // surface. Re-open the cached assets only when the user requests playback.
+  function suspendLocal() {
+    session.current++;
+    pause(true);
+    setSuspended(true);
+    setSource(undefined);
+    setReady(false);
+    display(true);
+    persist(true);
+  }
+  function returnToPhone(play: boolean, stop: boolean) {
+    detach(stop);
+    setTV(undefined);
+    setPanel((value) => (value === "cast" ? undefined : value));
+    setCastNote("");
+    if (
+      !play ||
+      appLocked ||
+      AppState.currentState === "background" ||
+      done.current
+    ) {
+      suspendLocal();
+      return;
+    }
+    setSuspended(false);
+    setReady(false);
+    pause(false);
+  }
   function finish() {
     if (done.current) return;
     done.current = true;
@@ -278,6 +330,7 @@ export default function Player({
     setTime(0);
     done.current = false;
     setEnded(false);
+    setSuspended(false);
     pause(false);
     setRetry((n) => n + 1);
   }
@@ -290,16 +343,20 @@ export default function Player({
     change(file, fromStart, tv);
   }
   useEffect(() => {
-    live.current = true;
+    if (appLocked && !tv && !suspended) suspendLocal();
     const subscription = AppState.addEventListener("change", (s) => {
       if (s === "background") {
-        if (!remote.current) pause(true);
-        persist(true);
+        if (tv) persist(true);
+        else if (!suspended) suspendLocal();
       }
     });
+    return () => subscription.remove();
+  }, [tv, suspended, appLocked]);
+  useEffect(() => {
+    live.current = true;
     return () => {
       live.current = false;
-      subscription.remove();
+      discovery.current++;
       Cast.stopDiscovery();
       detach();
       persist(true);
@@ -308,10 +365,26 @@ export default function Player({
   }, []);
   useEffect(() => {
     const n = ++session.current;
+    if (suspended && !tv) {
+      void Media.unpublish();
+      return;
+    }
     let cancelled = false,
+      deadline: ReturnType<typeof setTimeout> | undefined,
       interval: ReturnType<typeof setInterval> | undefined;
     const current = () => !cancelled && n === session.current && live.current;
+    // Include native directory reads and playlist mapping in the opening
+    // deadline. A slow file provider must not leave the spinner up forever.
+    const opening = setTimeout(() => {
+      if (!current()) return;
+      cancelled = true;
+      playback.clear(movie.root.id);
+      prepared.current = undefined;
+      setError("读取视频文件超时。请检查存储设备或目录权限后重试。");
+    }, 15000);
     advanced.current = false;
+    firstFrame.current = false;
+    failed.current = false;
     setError("");
     setReady(false);
     setSource(undefined);
@@ -321,78 +394,127 @@ export default function Player({
     display(true);
     async function load() {
       try {
-        const pack = await buildAssets(movie, files, (uri) => Media.read(uri));
-        if (!current()) return;
+        if (!prepared.current) {
+          const result = await playback.prepare(movie, current);
+          if (!current()) return;
+          prepared.current = {
+            ...result,
+            assets: JSON.stringify(result.assets),
+          };
+        }
+        const pack = prepared.current;
         setTotal(pack.total);
         if (pack.duration) {
           dur.current = pack.duration;
           setDuration(pack.duration);
         }
-        const base = await Media.publish(JSON.stringify(pack.assets), !!tv);
+        const assets = pack.assets;
+        const base =
+          engine === "media3" && !tv
+            ? await Media.openPlaylist(assets)
+            : await Media.publish(assets, !!tv);
         if (!current()) return;
+        clearTimeout(opening);
         const url = base + pack.first;
         if (!tv) {
-          setSource({
-            url,
-          });
+          setSource({ url, session: n });
           return;
         }
         remote.current = tv;
-        await Cast.connect(tv.id, url, movie.title, Math.round(pos.current));
-        if (!current()) return;
-        pause(false);
-        setReady(true);
+        const monitor = new CastMonitor(tv, base, Date.now());
+        const active = () => current() && remote.current === tv;
+        function leave(message: string, stop = false) {
+          if (!tv || !active()) return;
+          clearInterval(interval);
+          clearTimeout(deadline);
+          const backup =
+            !monitor.confirmed && !monitor.foreign && nextReceiver(tv);
+          if (backup) {
+            detach(stop);
+            setCastNote("正在尝试备用服务");
+            setTV(backup);
+            return;
+          }
+          returnToPhone(false, stop && !monitor.foreign);
+          Alert.alert(
+            monitor.confirmed ? "投屏已结束" : "投屏未成功",
+            message + "已切回手机并保留播放位置。",
+          );
+        }
+        deadline = setTimeout(
+          () => leave("未能确认电视开始播放。", true),
+          startupLimit,
+        );
+        try {
+          await Cast.connect(tv.id, url, movie.title, Math.round(pos.current));
+        } catch {
+          leave("电视未接受播放请求。");
+          return;
+        }
+        if (!active()) return;
+        setCastNote("等待电视开始播放");
         let failures = 0,
-          played = false;
-        interval = setInterval(async () => {
-          if (!current() || remoteBusy.current || done.current) return;
-          remoteBusy.current = true;
+          busy = false;
+        const poll = async () => {
+          if (!active() || busy || done.current) return;
+          busy = true;
           const cmd = remoteRevision.current;
           try {
-            const status = await Cast.status(tv.id);
-            if (!current() || cmd !== remoteRevision.current) return;
-            if (status.mediaUrl && status.mediaUrl !== url) {
-              detach(false);
-              setTV(undefined);
-              pause(true);
-              Alert.alert("投屏已结束", "电视已切换到其他内容。");
-              return;
-            }
+            const [status, bytes] = await Promise.all([
+              Cast.status(tv.id),
+              Media.streamedBytes(base),
+            ]);
+            if (!active() || cmd !== remoteRevision.current) return;
             failures = 0;
-            if (status.state === "PLAYING") played = true;
-            if (
-              played &&
-              status.state === "STOPPED" &&
-              dur.current > 0 &&
-              Math.max(status.positionMs, pos.current) > dur.current - 2400
-            ) {
+            const wasPlaying = monitor.confirmed;
+            const result = monitor.sample(
+              status,
+              bytes,
+              Date.now(),
+              pos.current,
+              dur.current,
+            );
+            if (result === "waiting") return;
+            if (result === "changed") return leave("电视已切换到其他内容。");
+            if (result === "ended") {
+              clearInterval(interval);
               endAction.current();
               return;
             }
-            if (status.state !== "TRANSITIONING") {
-              pause(status.state !== "PLAYING");
-              progress(
-                status.state === "STOPPED" ? pos.current : status.positionMs,
-                status.durationMs,
+            if (result === "stopped") return leave("电视已停止播放。");
+            if (result === "failed") return leave("电视无法播放此视频。");
+            if (result === "timeout")
+              return leave(
+                wasPlaying
+                  ? "电视播放进度长时间未更新。"
+                  : "未能确认电视开始播放。",
+                true,
               );
+            if (!wasPlaying) {
+              clearTimeout(deadline);
+              rememberReceiver(tv);
+              setReady(true);
             }
-          } catch (e) {
-            if (current() && ++failures >= 3) {
-              detach(false);
-              setTV(undefined);
-              pause(true);
-              Alert.alert("电视连接中断", "已切回手机，保留上次播放位置。");
-            }
+            setCastNote(result === "buffering" ? "电视缓冲中" : "");
+            if (result === "buffering") return;
+            pause(result === "paused");
+            // Some receivers briefly reset their clock while closing.
+            if (status.positionMs > 0)
+              progress(status.positionMs, status.durationMs);
+          } catch {
+            if (active() && cmd === remoteRevision.current && ++failures >= 3)
+              leave("与电视的连接已中断。");
           } finally {
-            remoteBusy.current = false;
+            busy = false;
           }
-        }, 1300);
+        };
+        interval = setInterval(poll, 1300);
+        void poll();
       } catch (e) {
+        clearTimeout(opening);
         if (!current()) return;
         if (tv) {
-          detach();
-          setTV(undefined);
-          pause(true);
+          returnToPhone(false, true);
           Alert.alert("投屏失败", errorText(e));
         } else setError(errorText(e));
       }
@@ -400,25 +522,34 @@ export default function Player({
     void load();
     return () => {
       cancelled = true;
+      clearTimeout(opening);
+      clearTimeout(deadline);
       clearInterval(interval);
       detach();
     };
-  }, [tv, retry, soft]);
+  }, [tv, retry, engine, suspended]);
   useEffect(() => {
-    if (!source || error || paused || ended || tv) return;
-    // VLC may report Playing before the decoder delivers the first frame.
+    if (
+      !source ||
+      source.session !== session.current ||
+      error ||
+      paused ||
+      ended ||
+      tv
+    )
+      return;
+    // Playlist duration and a moving demux clock do not prove a frame was rendered.
     const watchdog = setTimeout(
       () => {
-        if (advanced.current) return;
-        if (!soft) setSoft(true);
-        else setError("未收到视频画面。请检查文件和目录权限。");
+        if (androidHls ? firstFrame.current : advanced.current) return;
+        decodeFailed();
       },
-      soft ? 25000 : 10500,
+      androidHls ? frameTimeout[engine] : soft ? 25000 : 10500,
     );
     return () => clearTimeout(watchdog);
-  }, [source, soft, paused, ended, error, tv]);
+  }, [source, engine, paused, ended, error, tv]);
   useEffect(() => {
-    if (!source || ready || error) return;
+    if (!source || ready || error || androidHls) return;
     const id = setTimeout(() => {
       setError(
         "视频打开超时，请检查目录权限、分片完整性，或切换解码方式后重试。",
@@ -446,6 +577,7 @@ export default function Player({
   }, [show, paused, panel, ready, flash, tv]);
   useEffect(() => {
     const listener = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (appLocked) return false;
       back();
       return true;
     });
@@ -458,23 +590,44 @@ export default function Player({
     } else if (immersive) setFullscreen(false);
     else close();
   }
-  function nativeEvent(p: Progress) {
-    if (tv || !live.current) return;
-    if (p.audio) setTracks(p);
-    if (p.kind === "error") {
-      if (!soft) {
-        setSoft(true);
-        return;
-      }
-      setError("无法解码视频。请检查文件是否完整，或切换解码方式后重试。");
+  function decodeFailed() {
+    if (failed.current || !live.current) return;
+    failed.current = true;
+    if (engines.length > 1) {
+      setEngines(engines.slice(1));
       return;
     }
+    playback.clear(movie.root.id);
+    setError(
+      androidHls
+        ? "未能解码离线视频。请在「选项」中打开所在目录，检查分片是否完整及本地密钥是否存在。"
+        : "无法解码视频。请检查文件是否完整，或切换解码方式后重试。",
+    );
+  }
+  function nativeEvent(p: Progress) {
+    if (
+      tv ||
+      !live.current ||
+      failed.current ||
+      source?.session !== session.current
+    )
+      return;
+    if (p.kind === "background") return suspendLocal();
+    if (p.audio) setTracks(p);
+    if (p.kind === "error") return decodeFailed();
+    if (p.kind === "frame") {
+      firstFrame.current = true;
+      if (androidHls && hardware) playback.rememberEngine(movie, engine);
+      setReady(true);
+    }
     if (p.kind === "ended") {
+      if (androidHls && !firstFrame.current) return decodeFailed();
       endAction.current();
       return;
     }
-    if (p.kind === "playing") setReady(true);
+    if (p.kind === "playing" && !androidHls) setReady(true);
     if (p.kind === "time" && !done.current) {
+      if (androidHls && !firstFrame.current) return;
       if (p.time > 0) advanced.current = true;
       if (!p.time && seek.target > 0 && !advanced.current) return;
       progress(p.time, p.duration);
@@ -494,12 +647,17 @@ export default function Player({
   function toggle() {
     setFlash((x) => x + 1);
     if (ended) return replay();
+    if (suspended) {
+      setSuspended(false);
+      pause(false);
+      return;
+    }
     if (!ready) return;
     if (tv) void command(paused ? "PLAY" : "PAUSE");
     pause(!paused);
   }
   function jump(ms: number) {
-    if (!ready || !dur.current || done.current) return;
+    if ((!ready && !suspended) || !dur.current || done.current) return;
     const target = clamp(Math.round(ms), 0, dur.current - 1);
     setFlash((x) => x + 1);
     progress(target, dur.current);
@@ -507,21 +665,28 @@ export default function Player({
     else setSeek((prev) => ({ target, seekId: prev.seekId + 1 }));
   }
   async function findTV() {
+    const id = ++discovery.current;
+    const current = () => live.current && discovery.current === id;
     setPanel("cast");
     setCastError("");
     searching(true);
     setDevices([]);
     try {
       await allowLan();
-      if (live.current) setDevices(await Cast.discover(3000));
+      if (!current()) return;
+      const found = await Cast.discover(3000);
+      if (current()) setDevices(groupReceivers(found));
     } catch (e) {
-      setCastError(errorText(e));
+      if (current()) setCastError(errorText(e));
     } finally {
-      searching(false);
+      if (current()) searching(false);
     }
   }
   function dismiss() {
-    if (panel === "cast") Cast.stopDiscovery();
+    if (panel === "cast") {
+      discovery.current++;
+      Cast.stopDiscovery();
+    }
     setPanel(undefined);
   }
   const gesture = useRef({ start: 0, x: 0, volume: 0, shade: 0, axis: "" }),
@@ -589,6 +754,7 @@ export default function Player({
     volume,
     fit,
     hardware: !soft,
+    requireFrame: androidHls,
     audio,
     ...seek,
   });
@@ -613,9 +779,9 @@ export default function Player({
           overflow: "hidden",
         }}
       >
-        {!!source && !error && (
+        {!!source && !tv && !suspended && !error && (
           <Video
-            key={source.url}
+            key={source.session}
             style={S.absoluteFill}
             config={config}
             onVideo={(e) => nativeEvent(e.nativeEvent)}
@@ -706,20 +872,39 @@ export default function Player({
               <ScrollError
                 error={error}
                 retry={() => {
+                  playback.clear(movie.root.id);
+                  prepared.current = undefined;
+                  setEngines(playbackOrder(androidHls, hardware));
+                  setSuspended(false);
                   setRetry((n) => n + 1);
                   pause(false);
                 }}
               />
-            ) : !ready ? (
+            ) : !ready && !suspended ? (
               <View style={[st.center, { gap: 8 }]}>
                 <ActivityIndicator color={C.teal} />
                 <Text style={st.sub}>
-                  {tv ? "正在连接 " + tv.name : "正在打开视频…"}
+                  {tv
+                    ? (castNote || "正在连接") + " · " + tv.name
+                    : !source && androidHls
+                      ? "正在读取本地分片…"
+                      : engine === "media3"
+                        ? "正在使用 Media3 解码…"
+                        : androidHls && soft
+                          ? "正在使用 VLC 软件解码…"
+                          : "正在打开视频…"}
                 </Text>
               </View>
             ) : (
               <View pointerEvents="box-none" style={[st.center, { gap: 4 }]}>
-                {tv && <Text style={st.label}>正在投屏 · {tv.name}</Text>}
+                {tv && (
+                  <Text style={st.label}>
+                    {ended
+                      ? "播放结束"
+                      : castNote || (paused ? "电视已暂停" : "正在投屏")}{" "}
+                    · {tv.name}
+                  </Text>
+                )}
                 <View
                   pointerEvents="box-none"
                   style={[st.row, st.center, { gap: 22 }]}
@@ -795,12 +980,7 @@ export default function Player({
                     />
                   </>
                 ) : (
-                  <Pressable
-                    onPress={() => {
-                      detach();
-                      setTV(undefined);
-                    }}
-                  >
+                  <Pressable onPress={() => returnToPhone(true, true)}>
                     <Text style={st.label}>结束投屏</Text>
                   </Pressable>
                 )}
@@ -1037,9 +1217,18 @@ export default function Player({
                   <Row
                     icon={RefreshCw}
                     name="使用软件解码"
+                    note={
+                      androidHls
+                        ? soft
+                          ? "当前使用 VLC 软件解码"
+                          : engine === "media3"
+                            ? "当前使用 Media3"
+                            : "当前使用 VLC 硬件解码"
+                        : undefined
+                    }
                     active={soft}
                     onPress={() => {
-                      setSoft(!soft);
+                      setEngines(playbackOrder(androidHls, soft));
                       dismiss();
                     }}
                   />
@@ -1050,6 +1239,15 @@ export default function Player({
                   />
                 </>
               )}
+              <Row
+                name="打开所在目录"
+                icon={FolderOpen}
+                onPress={() => {
+                  dismiss();
+                  if (!tv) pause(true);
+                  showLocation(movie);
+                }}
+              />
               <Text style={st.sub} selectable>
                 {movie.path}
               </Text>
@@ -1079,14 +1277,14 @@ export default function Player({
           {panel === "cast" &&
             (tv ? (
               <>
-                <Row name={tv.name} note={tv.address} icon={TvIcon} />
+                <Row
+                  name={tv.name}
+                  note={[tv.model, tv.address].filter(Boolean).join("  ")}
+                  icon={TvIcon}
+                />
                 <Button
-                  title="结束投屏，切回手机"
-                  onPress={() => {
-                    detach();
-                    setTV(undefined);
-                    dismiss();
-                  }}
+                  title={ready ? "结束投屏，切回手机" : "取消连接，切回手机"}
+                  onPress={() => returnToPhone(true, true)}
                 />
               </>
             ) : (
@@ -1102,10 +1300,25 @@ export default function Player({
                     <Row
                       key={device.id}
                       name={device.name}
-                      note={device.model + "  " + device.address}
+                      note={[
+                        device.model || device.manufacturer,
+                        device.address,
+                        device.alternatives?.length ? "备用服务可用" : "",
+                      ]
+                        .filter(Boolean)
+                        .join("  ")}
                       icon={TvIcon}
                       onPress={() => {
                         dismiss();
+                        if (done.current) {
+                          pos.current = 0;
+                          setTime(0);
+                          done.current = false;
+                          setEnded(false);
+                        }
+                        setCastNote("");
+                        setSuspended(false);
+                        setReady(false);
                         setTV(device);
                         pause(false);
                       }}

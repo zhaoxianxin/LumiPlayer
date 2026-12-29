@@ -3,6 +3,11 @@ package app.lumi.video
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.*
@@ -10,16 +15,32 @@ import android.provider.DocumentsContract as Docs
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.Promise
+import expo.modules.kotlin.functions.Queues
 import java.io.File
 import java.net.Inet4Address
 import java.security.MessageDigest
+import java.util.concurrent.Executors
 
 class LumiMediaModule : Module() {
   private val ctx get() = requireNotNull(appContext.reactContext)
   private val inbox get() = File(ctx.filesDir,"Received").apply { mkdirs() }
+  // Keep slow SAF catalog walks and frame extraction off the playback queue.
+  private val catalogWorker=Executors.newSingleThreadExecutor()
+  private val coverWorker=Executors.newSingleThreadExecutor()
   private var picker: Promise? = null
   private var media: LocalHttp? = null
   private var transfer: LocalHttp? = null
+  private val gestures by lazy { GestureLock(ctx) }
+  private var shield: View? = null
+  private val screenOff = object : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+      if (intent.action == Intent.ACTION_SCREEN_OFF) sendEvent("onScreenOff", Bundle.EMPTY)
+    }
+  }
+  private fun removeShield() {
+    shield?.let { (it.parent as? ViewGroup)?.removeView(it) }
+    shield = null
+  }
   private fun address():String {
     val manager = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     return manager.allNetworks.filter {
@@ -29,40 +50,63 @@ class LumiMediaModule : Module() {
       ?: error("请先连接本地 Wi-Fi，再重试")
   }
 
-  private fun scan(id:String): List<Map<String,Any>> {
-    val out = mutableListOf<Map<String,Any>>()
-    fun add(uri:Uri,path:String,size:Long,modified:Long){
-      out.add(mapOf("path" to path,"uri" to uri.toString(),"size" to size.toDouble(),"modified" to modified.toDouble()))
+  private fun catalog(id:String): android.util.AtomicFile {
+    val hash=MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString(""){"%02x".format(it)}
+    return android.util.AtomicFile(File(ctx.cacheDir,"catalog-$hash.json"))
+  }
+
+  // One directory per request keeps the Expo worker available for playback.
+  // In library mode avoid constructing document URIs for individual chunks.
+  private fun listing(id:String,token:String,prefix:String,formats:List<String>,parentHls:Boolean): Map<String,Any> {
+    val files=mutableListOf<Map<String,Any>>()
+    val folders=mutableListOf<Map<String,Any>>()
+    val catalog=formats.isNotEmpty()
+    val allowed=formats.toSet()
+    val number=Regex("[0-9]+(\\.(ts|m2ts|partts|m4s))?",RegexOption.IGNORE_CASE)
+    var numbered=false
+    var hls=parentHls
+    val segments=mutableListOf<Map<String,Any>>()
+    fun keep(name:String):Boolean {
+      if(!catalog)return true
+      if(!numbered && number.matches(name))numbered=true
+      val ext=name.substringAfterLast('.', "").lowercase()
+      if(ext=="m3u" || ext=="m3u8")hls=true
+      return ext in allowed && !(ext=="ts" && hls)
+    }
+    fun add(uri:Uri,name:String,size:Long,modified:Long){
+      val out=if(catalog && name.endsWith(".ts",true))segments else files
+      out.add(mapOf("path" to prefix+name,"uri" to uri.toString(),"size" to size.toDouble(),"modified" to modified.toDouble()))
     }
     if(id=="inbox"){
-      val dir=inbox
-      dir.walkTopDown().onEnter { !it.name.startsWith(".") }.filter { it.isFile && !it.name.startsWith(".") }.forEach {
-        add(Uri.fromFile(it),it.relativeTo(dir).invariantSeparatorsPath,it.length(),it.lastModified())
+      val root=inbox.canonicalFile
+      val dir=File(root,prefix).canonicalFile
+      require(dir==root || dir.path.startsWith(root.path+"/"))
+      for(f in dir.listFiles()?:error("无法读取接收目录")){
+        val name=f.name
+        if(name.startsWith("."))continue
+        if(f.isDirectory)folders.add(mapOf("token" to "$prefix$name/","path" to "$prefix$name/","modified" to f.lastModified().toDouble()))
+        else if(keep(name) && f.isFile)add(Uri.fromFile(f),name,f.length(),f.lastModified())
       }
     }else{
       val tree=Uri.parse(id)
-      val queue=ArrayDeque<Pair<String,String>>()
-      val visited=mutableSetOf<String>()
-      queue.add(Docs.getTreeDocumentId(tree) to "")
+      val parent=token.ifEmpty { Docs.getTreeDocumentId(tree) }
       val cols=arrayOf(Docs.Document.COLUMN_DOCUMENT_ID,Docs.Document.COLUMN_DISPLAY_NAME,
         Docs.Document.COLUMN_MIME_TYPE,Docs.Document.COLUMN_SIZE,Docs.Document.COLUMN_LAST_MODIFIED)
-      while(queue.isNotEmpty()){
-        val (parent,prefix)=queue.removeFirst()
-        if(!visited.add(parent))continue
-        val children=Docs.buildChildDocumentsUriUsingTree(tree,parent)
-        val cursor=ctx.contentResolver.query(children,cols,null,null,null)?:error("目录不可用，请重新授权")
-        cursor.use {
-          while(it.moveToNext()){
-            val child=it.getString(0)
-            val name=it.getString(1)?:continue
-            if(name=="."||name==".."||name.contains('/'))continue
-            if(it.getString(2)==Docs.Document.MIME_TYPE_DIR)queue.add(child to "$prefix$name/")
-            else add(Docs.buildDocumentUriUsingTree(tree,child),prefix+name,it.getLong(3),it.getLong(4))
-          }
+      val children=Docs.buildChildDocumentsUriUsingTree(tree,parent)
+      val cursor=ctx.contentResolver.query(children,cols,null,null,null)?:error("目录不可用，请重新授权")
+      cursor.use {
+        while(it.moveToNext()){
+          val name=it.getString(1)?:continue
+          if(name=="."||name==".."||name.contains('/'))continue
+          if(it.getString(2)==Docs.Document.MIME_TYPE_DIR)
+            folders.add(mapOf("token" to it.getString(0),"path" to "$prefix$name/","modified" to it.getLong(4).toDouble()))
+          else if(keep(name))add(Docs.buildDocumentUriUsingTree(tree,it.getString(0)),name,it.getLong(3),it.getLong(4))
         }
       }
     }
-    return out
+    if(!hls)files.addAll(segments)
+    else if(segments.size==1 && !Regex("[0-9]+\\.ts$",RegexOption.IGNORE_CASE).containsMatchIn(segments[0]["path"].toString()))files.addAll(segments)
+    return mapOf("files" to files,"folders" to folders,"numbered" to numbered)
   }
 
   private fun preview(uri:String,stamp:Double):Map<String,Any>{
@@ -86,7 +130,22 @@ class LumiMediaModule : Module() {
 
   override fun definition()=ModuleDefinition {
     Name("LumiMedia")
-    Events("onReceive")
+    Events("onReceive", "onScreenOff")
+    OnCreate { ctx.registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF)) }
+    OnActivityEntersBackground {
+      val host = appContext.currentActivity
+      if (host != null && shield == null) {
+        shield = View(host).apply {
+          setBackgroundColor(0xff0b1019.toInt())
+          isClickable = true
+          host.addContentView(this, ViewGroup.LayoutParams(-1, -1))
+        }
+      }
+    }
+    AsyncFunction("lockScreenReady") { removeShield() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("hasPattern") { gestures.exists() }
+    AsyncFunction("verifyPattern") { pattern: String -> gestures.verify(pattern) }
+    AsyncFunction("savePattern") { previous: String, next: String -> gestures.save(previous, next) }
     AsyncFunction("pick") { promise:Promise ->
       val a=requireNotNull(appContext.currentActivity)
       a.runOnUiThread {
@@ -112,9 +171,49 @@ class LumiMediaModule : Module() {
         }catch(e:Exception){p?.reject("ACCESS","无法保存权限，请选择可读取的本地目录",e)}
       }
     }
-    AsyncFunction("forget"){ id:String-> runCatching{ctx.contentResolver.releasePersistableUriPermission(Uri.parse(id),Intent.FLAG_GRANT_READ_URI_PERMISSION)};Unit }
-    AsyncFunction("scan"){ id:String->scan(id) }
-    AsyncFunction("preview"){ uri:String,stamp:Double -> preview(uri,stamp) }
+    AsyncFunction("forget"){ id:String-> catalog(id).delete();runCatching{ctx.contentResolver.releasePersistableUriPermission(Uri.parse(id),Intent.FLAG_GRANT_READ_URI_PERMISSION)};Unit }
+    AsyncFunction("openFolder"){ id:String,token:String,path:String->
+      val activity=requireNotNull(appContext.currentActivity)
+      val folder=if(id=="inbox"){
+        Docs.buildDocumentUri(ctx.packageName+".received","received:"+path.trimEnd('/'))
+      }else{
+        val tree=Uri.parse(id)
+        Docs.buildDocumentUriUsingTree(tree,token.ifEmpty{Docs.getTreeDocumentId(tree)})
+      }
+      try {
+        activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(folder,Docs.Document.MIME_TYPE_DIR)
+          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+      }catch(_:android.content.ActivityNotFoundException){
+        activity.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type="*/*"
+          putExtra(Docs.EXTRA_INITIAL_URI,folder)
+        })
+      }
+    }
+    AsyncFunction("listing"){ id:String,token:String,path:String,formats:List<String>,parentHls:Boolean,promise:Promise ->
+      val work=Runnable {
+        try {promise.resolve(listing(id,token,path,formats,parentHls))}
+        catch(e:Exception){promise.reject("LIST",e.message?:"无法访问目录",e)}
+      }
+      if(formats.isEmpty())work.run() else catalogWorker.execute(work)
+    }
+    AsyncFunction("readCatalog"){ id:String->
+      val file=catalog(id)
+      if(file.baseFile.isFile)String(file.readFully(),Charsets.UTF_8) else null
+    }
+    AsyncFunction("writeCatalog"){ id:String,content:String->
+      val file=catalog(id)
+      val out=file.startWrite()
+      try { out.write(content.toByteArray());file.finishWrite(out) }
+      catch(e:Exception){file.failWrite(out);throw e}
+    }
+    AsyncFunction("preview"){ uri:String,stamp:Double,promise:Promise ->
+      coverWorker.execute {
+        try {promise.resolve(preview(uri,stamp))}
+        catch(e:Exception){promise.reject("PREVIEW",e.message?:"无法生成封面",e)}
+      }
+    }
     AsyncFunction("read"){ uri:String ->
       val input=requireNotNull(ctx.contentResolver.openInputStream(Uri.parse(uri)))
       input.bufferedReader().use { reader ->
@@ -128,12 +227,18 @@ class LumiMediaModule : Module() {
       val f=File(requireNotNull(Uri.parse(uri).path)).canonicalFile
       require(f.path.startsWith(inbox.canonicalPath+"/")&&f.isFile&&f.delete()){"无法移除此文件"}
     }
+    AsyncFunction("openPlaylist"){ json:String->
+      media?.close();media=null
+      LocalPlaylist.open(json)
+    }
     AsyncFunction("publish"){ json:String,lan:Boolean ->
+      LocalPlaylist.clear()
       val host=if(lan)address() else "127.0.0.1"
       val server=LocalHttp(ctx,host,json,null,null){_,_->}
       media?.close();media=server;server.url
     }
-    AsyncFunction("unpublish"){ media?.close();media=null }
+    AsyncFunction("streamedBytes"){ base:String -> media?.takeIf { it.url == base }?.streamedBytes ?: 0.0 }
+    AsyncFunction("unpublish"){ LocalPlaylist.clear();media?.close();media=null }
     AsyncFunction("startUpload"){ html:String->
       transfer?.close()
       val server=LocalHttp(ctx,address(),null,inbox,html){name,size->
@@ -142,6 +247,12 @@ class LumiMediaModule : Module() {
       transfer=server;server.url
     }
     AsyncFunction("stopUpload"){ transfer?.close();transfer=null }
-    OnDestroy { media?.close();transfer?.close() }
+    OnDestroy {
+      runCatching { ctx.unregisterReceiver(screenOff) }
+      shield?.post { removeShield() }
+      catalogWorker.shutdownNow()
+      coverWorker.shutdownNow()
+      LocalPlaylist.clear();media?.close();transfer?.close()
+    }
   }
 }

@@ -193,8 +193,16 @@ internal class LanCastClient(private val context: Context) {
   }
   fun status(id: String): Map<String, Any> {
     val state = soap(id, "GetTransportInfo")
-    val position = soap(id, "GetPositionInfo")
-    return mapOf("state" to (state["CurrentTransportState"] ?: "UNKNOWN"), "positionMs" to milliseconds(position["RelTime"]), "durationMs" to milliseconds(position["TrackDuration"]), "mediaUrl" to (position["TrackURI"]?.takeIf { it.startsWith("http") } ?: ""))
+    // Some TVs stop answering GetPositionInfo as soon as the player exits.
+    val position = try { soap(id, "GetPositionInfo") } catch (_: Exception) { emptyMap() }
+    val time = listOfNotNull(position["RelTime"], position["AbsTime"]).firstOrNull { ':' in it }
+    return mapOf(
+      "state" to (state["CurrentTransportState"] ?: "UNKNOWN"),
+      "transportStatus" to (state["CurrentTransportStatus"] ?: ""),
+      "positionMs" to (time?.let { milliseconds(it) } ?: -1L),
+      "durationMs" to milliseconds(position["TrackDuration"]),
+      "mediaUrl" to (position["TrackURI"]?.takeIf { it.startsWith("http") } ?: "")
+    )
   }
   fun connect(id: String, uri: String, title: String, positionMs: Long) {
     val url = URL(uri); require(url.protocol in listOf("http", "https") && url.userInfo == null) { "视频地址无效" }

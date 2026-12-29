@@ -1,11 +1,14 @@
 import { requireNativeModule, requireNativeView } from "expo";
 import {
+  Alert,
   PermissionsAndroid,
   Platform,
   type Permission,
   type ViewProps,
 } from "react-native";
-import type { Root, Entry } from "./media";
+import type { Root, Movie } from "./media";
+import type { Listing } from "./catalog";
+import type { CastStatus } from "./cast";
 export type TV = {
   id: string;
   name: string;
@@ -29,15 +32,25 @@ export const Video = requireNativeView<
   }
 >("LumiPlayer");
 export const Media = requireNativeModule<{
+  hasPattern(): Promise<boolean>;
+  verifyPattern(pattern: string): Promise<boolean>;
+  savePattern(previous: string, next: string): Promise<boolean>;
+  lockScreenReady(): Promise<void>;
+  addListener(event: "onScreenOff", fn: () => void): { remove(): void };
   pick(): Promise<Root | null>;
   forget(id: string): Promise<void>;
-  scan(id: string): Promise<Entry[]>;
+  listing: Listing;
+  readCatalog(id: string): Promise<string | null>;
+  writeCatalog(id: string, value: string): Promise<void>;
   read(uri: string): Promise<string>;
   preview(
     uri: string,
     stamp: number,
   ): Promise<{ cover: string; duration: number }>;
+  openPlaylist(json: string): Promise<string>;
+  openFolder(id: string, token: string, path: string): Promise<void>;
   publish(json: string, lan: boolean): Promise<string>;
+  streamedBytes(base: string): Promise<number>;
   unpublish(): Promise<void>;
   startUpload(html: string): Promise<string>;
   stopUpload(): Promise<void>;
@@ -52,12 +65,7 @@ export const Cast = requireNativeModule<{
   stopDiscovery(): void;
   connect(id: string, url: string, title: string, ms: number): Promise<void>;
   command(id: string, key: string, ms: number): Promise<void>;
-  status(id: string): Promise<{
-    state: string;
-    positionMs: number;
-    durationMs: number;
-    mediaUrl?: string;
-  }>;
+  status(id: string): Promise<CastStatus>;
 }>("LumiCast");
 export async function allowLan() {
   if (Platform.OS === "android" && Number(Platform.Version) >= 37) {
@@ -79,3 +87,23 @@ export const errorText = (e: unknown) =>
     .split(/Caused by: |→ Caused by: /)
     .at(-1)!
     .replace(/^([\w.$]+Exception: )/, "");
+
+export function showLocation(movie: Movie) {
+  const folder = movie.path.slice(0, movie.path.lastIndexOf("/") + 1);
+  // Wait for the option sheet to leave the presentation stack.
+  setTimeout(
+    () =>
+      void Media.openFolder(movie.root.id, movie.directory ?? "", folder).catch(
+        () => {
+          Alert.alert(
+            "所在目录",
+            movie.root.name +
+              " / " +
+              movie.path +
+              "\n\n系统未能打开此目录，请在文件管理器中按以上路径查看。",
+          );
+        },
+      ),
+    Platform.OS === "ios" ? 400 : 100,
+  );
+}

@@ -94,6 +94,7 @@ final class LumiView:ExpoView,VLCMediaPlayerDelegate {
   private let player=VLCMediaPlayer()
   private var config:Configuration?
   private var sessionReady = false
+  private var suspended = false
   private var ready=false
   private var tracks=""
   private var nativeSize = CGSize.zero
@@ -103,11 +104,21 @@ final class LumiView:ExpoView,VLCMediaPlayerDelegate {
     addSubview(surface)
     player.delegate=self
     player.drawable=surface
+    NotificationCenter.default.addObserver(self, selector: #selector(enterBackground),
+      name: UIApplication.didEnterBackgroundNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(enterBackground),
+      name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
     VLCPlaybackLifetime.attach(to: player) { [weak self] in
       guard let self else { return }
       self.sessionReady = true
-      if self.config != nil { self.player.play() }
+      if self.config != nil && !self.suspended { self.player.play() }
     }
+  }
+  @objc private func enterBackground() {
+    guard !suspended else { return }
+    suspended = true
+    if player.isPlaying { player.pause() }
+    onVideo(["kind":"background"])
   }
   override func layoutSubviews() {
     super.layoutSubviews()
@@ -142,6 +153,7 @@ final class LumiView:ExpoView,VLCMediaPlayerDelegate {
     }
   }
   func configure(_ value:String){
+    guard !suspended else { return }
     guard let next=try? JSONDecoder().decode(Configuration.self,from:Data(value.utf8)),let url=URL(string:next.url) else {onVideo(["kind":"error"]);return}
     let before=config;config=next
     if before?.url != next.url {
@@ -168,6 +180,10 @@ final class LumiView:ExpoView,VLCMediaPlayerDelegate {
     else if !c.paused && old?.paused==true {player.play()}
   }
   func mediaPlayerStateChanged(_ aNotification:Notification){
+    if suspended {
+      if player.state == .playing && player.isPlaying { player.pause() }
+      return
+    }
     switch player.state {
     case .playing:
       updateVideoSize()
@@ -182,7 +198,7 @@ final class LumiView:ExpoView,VLCMediaPlayerDelegate {
     default: break
     }
   }
-  func mediaPlayerTimeChanged(_ aNotification:Notification) {if ready {updateVideoSize();emit("time")}}
+  func mediaPlayerTimeChanged(_ aNotification:Notification) {if ready && !suspended {updateVideoSize();emit("time")}}
   private func emit(_ kind:String){
     var payload:[String:Any]=["kind":kind,"time":max(0,Int(player.time.intValue)),"duration":max(0,Int(player.media?.length.intValue ?? 0))]
     let key="\(player.numberOfAudioTracks)-\(player.currentAudioTrackIndex)"
@@ -197,6 +213,7 @@ final class LumiView:ExpoView,VLCMediaPlayerDelegate {
     onVideo(payload)
   }
   deinit {
+    NotificationCenter.default.removeObserver(self)
     player.delegate=nil
     player.drawable=nil
     player.stop()
