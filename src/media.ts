@@ -26,6 +26,13 @@ export const playlists = ["m3u8", "m3u"];
 export const ext = (s: string) =>
   s.split("/").pop()!.split(".").pop()!.toLowerCase();
 export const base = (s: string) => s.slice(0, s.lastIndexOf("/") + 1);
+const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+// UC's local_index.m3u8 can point to "0", "1", ... and to a separate "k0".
+// Keep these files out of the standalone video list.
+const ucCacheName = /^(?:k)?\d+$/i;
+const genericIndex = /^(index|local_index|playlist|local|master|video|0)$/i;
+const segmentNumber = /^(\d+)(?:\.(ts|m2ts|partts|m4s))?$/i;
+type ResourceUse = "media" | "fragment" | "map" | "key" | "playlist";
 export const stem = (s: string) =>
   s
     .split("/")
@@ -50,6 +57,16 @@ export const sizeLabel = (n: number) =>
         ? Math.ceil(n / 1024) + " KB"
         : "未知大小";
 export function indexMovies(root: Root, files: Entry[]): Movie[] {
+  const ucDirs = new Set(
+    files
+      .filter((f) => segmentNumber.test(basename(f.path)))
+      .map((f) => base(f.path)),
+  );
+  const localIndexes = new Set(
+    files
+      .filter((f) => /^local_index\.m3u8$/i.test(basename(f.path)))
+      .map((f) => base(f.path)),
+  );
   const hlsDirs = files
     .filter((x) => playlists.includes(ext(x.path)))
     .map((x) => base(x.path));
@@ -61,6 +78,14 @@ export function indexMovies(root: Root, files: Entry[]): Movie[] {
     .filter((f) => {
       const format = ext(f.path);
       if (!videos.includes(format)) return false;
+      // A UC download often includes the original online index alongside
+      // the local one. Only collapse this pair in a numbered cache directory.
+      if (
+        /^index\.m3u8$/i.test(basename(f.path)) &&
+        ucDirs.has(base(f.path)) &&
+        localIndexes.has(base(f.path))
+      )
+        return false;
       if (
         format === "ts" &&
         hlsDirs.some((d) => base(f.path).startsWith(d)) &&
@@ -77,8 +102,7 @@ export function indexMovies(root: Root, files: Entry[]): Movie[] {
         root,
         format,
         title:
-          playlists.includes(format) &&
-          /^(index|playlist|local|master|video|0)$/i.test(name)
+          playlists.includes(format) && genericIndex.test(name)
             ? f.path.split("/").at(-2) || root.name
             : name,
       };
@@ -114,23 +138,109 @@ function normalize(path: string) {
 /** Resolve only items that appeared in the selected folder's native scan. Never fetch a playlist URL. */
 function resolver(files: Entry[]) {
   const paths = new Map<string, Entry>(),
-    names = new Map<string, Entry[]>();
+    names = new Map<string, Entry[]>(),
+    numbered = new Map<string, Entry[]>(),
+    numberedDirs = new Set<string>(),
+    playlistDirs = new Set<string>();
+  const fallbackDirs = new Map<string, string[]>();
+  const numberId = (value: string) => value.replace(/^0+(?=\d)/, "");
   for (const file of files) {
     const path = normalize(file.path);
+    const name = basename(path);
+    if (!localResources.has(ext(path)) && !ucCacheName.test(name)) continue;
+    if (playlists.includes(ext(path))) playlistDirs.add(base(path));
     paths.set(path, file);
-    const name = path.split("/").pop()!;
     const group = names.get(name) || [];
     group.push(file);
     names.set(name, group);
+    const match = segmentNumber.exec(name);
+    if (match) {
+      const dir = base(path);
+      numberedDirs.add(dir);
+      const id = dir + numberId(match[1]);
+      const entries = numbered.get(id) || [];
+      entries.push(file);
+      numbered.set(id, entries);
+    }
   }
-  return (ref: string, owner: Entry) => {
+  return (ref: string, owner: Entry, use: ResourceUse) => {
     let decoded = ref.split(/[?#]/)[0].replace(/\\/g, "/");
     try {
       decoded = decodeURIComponent(decoded);
     } catch {}
     const suffix = decoded.replace(/^[\w+.-]+:\/{2}[^/]*/, "");
-    const name = normalize(suffix).split("/").pop()!;
-    const local = base(owner.path);
+    const name = basename(normalize(suffix));
+    const local = base(normalize(owner.path));
+    const numeric = segmentNumber.exec(name);
+    const isKey = /^k\d+$/i.test(name);
+    if (numeric || isKey) {
+      // UC reuses small numbers across downloads. Resolve the directory
+      // first, then allow aliases like "0" and "000.ts" inside it only.
+      const dirs = new Set([base(normalize(local + suffix))]);
+      const target = base(normalize(suffix));
+      if (target) {
+        // Strip only old path prefixes, retaining the longest matching suffix.
+        for (let dir = target; dir; dir = dir.slice(dir.indexOf("/") + 1)) {
+          if (numberedDirs.has(dir) || paths.has(dir + name)) {
+            dirs.add(dir);
+            break;
+          }
+        }
+      }
+      const sibling = local + stem(owner.path) + "/";
+      dirs.add(sibling);
+      dirs.add(local);
+      const ambiguous = () =>
+        Error("找到多个同名或同号文件「" + name + "」，请单独添加该影片目录。");
+      // A generic index may have its segments in one unnamed subfolder.
+      // Don't borrow an episode's missing pieces from another episode.
+      if (
+        !target &&
+        genericIndex.test(stem(owner.path)) &&
+        !numberedDirs.has(local) &&
+        !numberedDirs.has(sibling)
+      ) {
+        let nested = fallbackDirs.get(local);
+        if (!nested) {
+          nested = [...numberedDirs].filter(
+            (dir) =>
+              dir.startsWith(local) &&
+              !playlistDirs.has(dir) &&
+              base(dir.slice(0, -1)) === local,
+          );
+          fallbackDirs.set(local, nested);
+        }
+        if (nested.length === 1) dirs.add(nested[0]);
+        else if (nested.length > 1 && !paths.has(local + name))
+          throw ambiguous();
+      }
+      for (const dir of dirs) {
+        const exact = paths.get(dir + name);
+        if (use === "key") {
+          if (exact && ucCacheName.test(name) && exact.size === 16)
+            return exact;
+          continue;
+        }
+        if (!numeric || use === "playlist") continue;
+        if (exact) return exact;
+        const aliases = numbered.get(dir + numberId(numeric[1])) ?? [];
+        const matches = aliases.filter(
+          (entry) =>
+            !numeric[2] ||
+            /^\d+$/.test(basename(entry.path)) ||
+            (ext(name) === "m4s") === (ext(entry.path) === "m4s"),
+        );
+        if (matches.length > 1) throw ambiguous();
+        if (matches.length === 1) return matches[0];
+      }
+      throw Error(
+        "缺少本地" +
+          (use === "key" ? "密钥" : "分片") +
+          "「" +
+          name +
+          "」。请确认该影片已下载完整，并选择包含清单和分片的文件夹。",
+      );
+    }
     for (const path of [
       local + suffix,
       suffix,
@@ -156,6 +266,13 @@ function resolver(files: Entry[]) {
     );
   };
 }
+function resourceFormat(path: string, use: ResourceUse) {
+  if (!ucCacheName.test(basename(path)))
+    return ext(path) === "partts" ? "ts" : ext(path);
+  if (use === "key") return "key";
+  if (use === "map") return "mp4";
+  return use === "fragment" ? "m4s" : "ts";
+}
 export async function buildAssets(
   video: Entry,
   files: Entry[],
@@ -164,19 +281,19 @@ export async function buildAssets(
   const assets: Asset[] = [],
     known = new Map<string, string>(),
     active = new Set<string>();
-  const resolve = resolver(
-    playlists.includes(ext(video.path))
-      ? files.filter((f) => localResources.has(ext(f.path)))
-      : [],
-  );
+  const resolve = resolver(playlists.includes(ext(video.path)) ? files : []);
   let duration = 0,
     total = 0;
-  async function add(f: Entry, depth = 0): Promise<string> {
+  async function add(
+    f: Entry,
+    depth = 0,
+    use: ResourceUse = "playlist",
+  ): Promise<string> {
     if (active.has(f.uri) || depth > 12)
       throw Error("播放清单循环引用或嵌套过深");
     const existing = known.get(f.uri);
     if (existing) return existing;
-    const format = ext(f.path),
+    const format = resourceFormat(f.path, use),
       hls = playlists.includes(format);
     const key =
       assets.length +
@@ -200,16 +317,20 @@ export async function buildAssets(
       throw Error("无法识别此清单。请确认文件是完整的本地 HLS 视频。");
     let count = 0,
       length = 0;
+    let mapped = false,
+      variant = false;
     const lines: string[] = [];
     for (const raw of source.split(/\r?\n/)) {
       let line = raw.trim();
       if (/^#EXT-X-MEDIA:.*\bTYPE=(SUBTITLES|CLOSED-CAPTIONS)\b/i.test(line))
         continue;
-      if (line.startsWith("#EXT-X-STREAM-INF:"))
+      if (line.startsWith("#EXT-X-STREAM-INF:")) {
+        variant = true;
         line = line.replace(
           /,(?:SUBTITLES|CLOSED-CAPTIONS)=(?:"[^"]*"|[^,]+)/gi,
           "",
         );
+      }
       const dur = /^#EXTINF:([\d.]+)/.exec(line);
       if (dur) length += Number(dur[1]) || 0;
       if (
@@ -218,16 +339,30 @@ export async function buildAssets(
       )
         throw Error("此视频使用受保护的加密格式，请在原应用播放。");
       if (line && !line.startsWith("#")) {
-        line = await add(resolve(line, f), depth + 1);
+        const kind = variant ? "playlist" : mapped ? "fragment" : "media";
+        line = await add(resolve(line, f, kind), depth + 1, kind);
+        variant = false;
         count++;
       } else if (line.startsWith("#EXT") && line.includes("URI=")) {
+        const kind = /^#EXT-X-(SESSION-)?KEY:/.test(line)
+          ? "key"
+          : line.startsWith("#EXT-X-MAP:")
+            ? "map"
+            : line.startsWith("#EXT-X-PART:")
+              ? "fragment"
+              : "playlist";
+        if (kind === "map") mapped = true;
         const refs = [...line.matchAll(/\bURI=(?:"([^"]+)"|([^,\s]+))/g)];
         if (!refs.length) throw Error("清单资源地址格式错误");
         for (const match of refs)
           line = line.replace(
             match[0],
             'URI="' +
-              (await add(resolve(match[1] || match[2], f), depth + 1)) +
+              (await add(
+                resolve(match[1] || match[2], f, kind),
+                depth + 1,
+                kind,
+              )) +
               '"',
           );
       }

@@ -84,3 +84,125 @@ test("time and resume semantics", () => {
   assert.equal(resume({ time: 4010, duration: 10000 }), 4010);
   assert.equal(resume({ time: 4010, duration: 10000, done: true }), 0);
 });
+
+test("UC local_index supersedes the online copy and resolves extensionless resources in order", async () => {
+  const f = fixtures([
+    "A/local_index.m3u8",
+    "A/index.m3u8",
+    "A/0",
+    "A/1",
+    "A/10",
+    "A/k0",
+    "B/0",
+    "B/1",
+    "B/k0",
+    "C/index.m3u8",
+    "C/local_index.m3u8",
+  ]);
+  f[5].size = f[8].size = 16;
+  const library = indexMovies(inbox, f);
+  assert.deepEqual(
+    library.map((x) => x.path),
+    ["A/local_index.m3u8", "C/index.m3u8", "C/local_index.m3u8"],
+  );
+  assert.equal(library[0].title, "A");
+  const old = "file:///storage/emulated/0/UCDownloads/VideoData/A/";
+  const r = await parse(
+    f,
+    `#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI="${old}k0"
+#EXTINF:2,
+${old}0
+#EXTINF:3,
+${old}%31%30?foo=bar
+#EXTINF:4,
+1
+#EXTINF:1,
+0`,
+  );
+  assert.deepEqual(
+    r.assets.slice(1).map((a) => a.uri),
+    [5, 2, 4, 3].map((i) => f[i].uri),
+  );
+  assert.equal(r.total, 316);
+  assert.equal(r.duration, 10000);
+  assert.match(r.assets[0].text, /URI="1.key"/);
+  assert.match(
+    r.assets[0].text,
+    /2\.ts\n#EXTINF:3,\n3\.ts\n#EXTINF:4,\n4\.ts\n#EXTINF:1,\n2\.ts/,
+  );
+  assert.equal(r.assets[1].mime, "application/octet-stream");
+  assert.ok(r.assets.slice(2).every((a) => a.mime === "video/mp2t"));
+});
+
+test("UC numeric aliases stay within the selected episode and respect explicit subfolders", async () => {
+  const f = fixtures([
+    "B/index.m3u8",
+    "A/0",
+    "B/000.ts",
+    "B/1",
+    "B/2.partts",
+    "B/sub/0",
+    "B/003.TS",
+    "A/4",
+  ]);
+  const r = await parse(f, "#EXTM3U\n#EXTINF:2,\n0\n1.ts\n002.ts\nsub/0\n3");
+  assert.deepEqual(
+    r.assets.slice(1).map((a) => a.uri),
+    [2, 3, 4, 5, 6].map((i) => f[i].uri),
+  );
+  assert.ok(r.assets.slice(1).every((a) => a.mime === "video/mp2t"));
+  await assert.rejects(parse(f, "#EXTM3U\n4"), /缺少本地分片「4」/);
+  const moved = fixtures([
+    "VideoData/B.m3u8",
+    "VideoData/A/0",
+    "VideoData/B/0",
+  ]);
+  const relinked = await parse(
+    moved,
+    "#EXTM3U\nfile:///sdcard/UCDownloads/VideoData/B/0",
+  );
+  assert.equal(relinked.assets[1].uri, moved[2].uri);
+  await assert.rejects(
+    parse(fixtures(["A.m3u8", "B/0"]), "#EXTM3U\n0"),
+    /缺少/,
+  );
+  await assert.rejects(
+    parse(fixtures(["index.m3u8", "B/index.m3u8", "B/0"]), "#EXTM3U\n0"),
+    /缺少/,
+  );
+});
+
+test("UC refuses ambiguous aliases, unknown extensionless files, missing keys and key-as-media", async () => {
+  const f = fixtures([
+    "index.m3u8",
+    "000.ts",
+    "0.partts",
+    "k0",
+    "private",
+    "note.0",
+  ]);
+  await assert.rejects(parse(f, "#EXTM3U\n0"), /同号/);
+  for (const ref of ["private", "note.0", "k0"])
+    await assert.rejects(parse(f, "#EXTM3U\n" + ref), /缺少/);
+  await assert.rejects(
+    parse(f, '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k0"\n000.ts'),
+    /缺少本地密钥/,
+  );
+  f.push(file("0"));
+  assert.equal((await parse(f, "#EXTM3U\n0")).assets[1].uri, f.at(-1).uri);
+  await assert.rejects(
+    parse(f, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=123\n0"),
+    /缺少/,
+  );
+});
+
+test("UC extensionless initialization and fragments use MP4 and M4S resource types", async () => {
+  const r = await parse(
+    fixtures(["index.m3u8", "0", "1"]),
+    '#EXTM3U\n#EXT-X-MAP:URI="0"\n#EXTINF:2,\n1',
+  );
+  assert.match(r.assets[0].text, /URI="1.mp4"\n#EXTINF:2,\n2.m4s/);
+  assert.equal(r.assets[1].mime, "video/mp4");
+  assert.equal(r.assets[2].mime, "video/iso.segment");
+});

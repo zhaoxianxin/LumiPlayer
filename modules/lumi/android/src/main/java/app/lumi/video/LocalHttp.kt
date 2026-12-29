@@ -79,8 +79,10 @@ internal class LocalHttp(
       if(length<=0||length>folder.usableSpace-67108864)return respond("507 Insufficient Storage")
       val name=Uri.decode(headers["x-file-name"]?:"")
       val parts=name.split('/')
+      val leaf=parts.last()
+      val ucFile=leaf.matches(Regex("[0-9]+")) || (length==16L && leaf.matches(Regex("[kK][0-9]+")))
       if(parts.size>24||parts.any{it.isBlank()||it.startsWith('.')||it.contains('\\')||it.any{c->c.code<32}||it.toByteArray().size>240}||
-        !name.substringAfterLast('.').lowercase().matches(Regex("mp4|m4v|mkv|webm|mov|qt|avi|flv|f4v|mpg|mpeg|m2v|vob|ts|mts|m2ts|m3u8|m3u|3gp|3g2|wmv|asf|rm|rmvb|ogv|ogm|divx|mxf|dv|hevc|h264|h265|av1|y4m|dat|m4s|key|bin|aac|m4a|jpg|png|jpeg|partts")))return respond("415 Unsupported Media Type")
+        !ucFile && !leaf.substringAfterLast('.', "").lowercase().matches(Regex("mp4|m4v|mkv|webm|mov|qt|avi|flv|f4v|mpg|mpeg|m2v|vob|ts|mts|m2ts|m3u8|m3u|3gp|3g2|wmv|asf|rm|rmvb|ogv|ogm|divx|mxf|dv|hevc|h264|h265|av1|y4m|dat|m4s|key|bin|aac|m4a|jpg|png|jpeg|partts")))return respond("415 Unsupported Media Type")
       val dst=File(folder,name).canonicalFile
       if(!dst.path.startsWith(folder.canonicalPath+"/"))return respond("403 Forbidden")
       if(dst.exists())return respond("409 Conflict")

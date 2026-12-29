@@ -129,9 +129,11 @@ final class LocalHTTP: @unchecked Sendable {
       guard length>0,length<(free?.intValue ?? 0)-67108864 else {return try reply("507 Insufficient Storage")}
       let name=headers["x-file-name"]?.removingPercentEncoding ?? ""
       let components=name.components(separatedBy:"/")
+      let leaf=components.last ?? ""
+      let ucFile=leaf.range(of:length==16 ? "^[kK]?[0-9]+$" : "^[0-9]+$",options:.regularExpression) != nil
       let allowed="mp4 m4v mkv webm mov qt avi flv f4v mpg mpeg m2v vob ts mts m2ts m3u8 m3u 3gp 3g2 wmv asf rm rmvb ogv ogm divx mxf dv hevc h264 h265 av1 y4m dat m4s key bin aac m4a jpg png jpeg partts"
       guard components.count<=24, components.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains("\\") && $0.rangeOfCharacter(from:.controlCharacters)==nil && $0.utf8.count<=240 }),
-            allowed.components(separatedBy:" ").contains((name as NSString).pathExtension.lowercased()) else {return try reply("415 Unsupported Media Type")}
+            ucFile || allowed.components(separatedBy:" ").contains((name as NSString).pathExtension.lowercased()) else {return try reply("415 Unsupported Media Type")}
       let dest=folder.appendingPathComponent(name).standardizedFileURL
       let parent=dest.deletingLastPathComponent()
       guard dest.resolvingSymlinksInPath().path.hasPrefix(folder.resolvingSymlinksInPath().path+"/") else {return try reply("403 Forbidden")}
